@@ -199,6 +199,10 @@
 
         <!-- Console tab -->
         <div class="tab-view" id="tabConsole" style="display:flex">
+          <!-- Crash doctor: when a server dies, say what went wrong in one
+               sentence and offer the fix Omnex can actually carry out, instead
+               of leaving four hundred lines of log to be read by hand. -->
+          <div class="crash-banner" id="crashBanner" style="display:none"></div>
           <div class="console-output" id="consoleOutput">
             <div class="log-line"><span class="log-ts">--:--:--</span><span class="log-dim">Omnex ready. Select or add a server to begin.</span></div>
           </div>
@@ -711,9 +715,14 @@
           📦 Installed <span id="installedModCount" style="color:var(--text-dim); font-weight:400"></span>
           <!-- Exports a Modrinth .mrpack: the mod list as download links, plus any
                jar Omnex cannot trace back to Modrinth bundled in directly. -->
-          <button class="btn-storage-action" id="btnExportPack" style="margin-left:auto" onclick="exportModpack()"
+          <!-- Omnex records the Modrinth version of every mod it installs, so
+               this is a comparison rather than a guess. -->
+          <button class="btn-storage-action" id="btnCheckModUpdates" style="margin-left:auto" onclick="checkModUpdates()"
+            title="Ask Modrinth whether any installed mod has a newer build for this server">🔄 Updates</button>
+          <button class="btn-storage-action" id="btnExportPack" onclick="exportModpack()"
             title="Save this server’s mods as a .mrpack you can import into Omnex, the Modrinth app or Prism">⬆ Export .mrpack</button>
         </div>
+        <div id="modUpdatePanel" style="display:none"></div>
         <div class="mod-installed-list" id="installedModList">
           <div class="empty-msg-sm">Loading…</div>
         </div>

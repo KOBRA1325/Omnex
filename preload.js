@@ -178,6 +178,17 @@ contextBridge.exposeInMainWorld('nexus', {
   detectMcLoader:        (id)     => ipcRenderer.invoke('detect-mc-loader', id),
   deleteMod:             (serverId, modPath) => ipcRenderer.invoke('delete-mod', { serverId, modPath }),
 
+  // Mod updates — Omnex records the Modrinth version it installed, so these
+  // compare against it rather than guessing from filenames.
+  checkModUpdates:       (serverId)          => ipcRenderer.invoke('check-mod-updates', serverId),
+  updateMod:             (serverId, projectId) => ipcRenderer.invoke('update-mod', { serverId, projectId }),
+  updateAllMods:         (serverId, projectIds) => ipcRenderer.invoke('update-all-mods', { serverId, projectIds }),
+
+  // Crash doctor
+  diagnoseCrash:         (serverId)          => ipcRenderer.invoke('diagnose-crash', serverId),
+  clearCrashDiagnosis:   (serverId)          => ipcRenderer.invoke('clear-crash-diagnosis', serverId),
+  acceptEula:            (serverId)          => ipcRenderer.invoke('accept-eula', serverId),
+
   // tModLoader mods (.tmod via Steam Workshop, anonymous SteamCMD)
   tmlListMods:           (serverId)          => ipcRenderer.invoke('tml-list-mods', serverId),
   tmlToggleMod:          (serverId, name, enabled) => ipcRenderer.invoke('tml-toggle-mod', { serverId, name, enabled }),
@@ -212,6 +223,7 @@ contextBridge.exposeInMainWorld('nexus', {
   onBackupCreated:      (cb) => ipcRenderer.on('backup-created',       (_, d) => cb(d)),
   onConsoleProgress:    (cb) => ipcRenderer.on('console-progress',     (_, d) => cb(d)),
   onServerCrashed:      (cb) => ipcRenderer.on('server-crashed',       (_, d) => cb(d)),
+  onCrashDiagnosis:     (cb) => ipcRenderer.on('crash-diagnosis',      (_, d) => cb(d)),
   onServerConfigChanged:(cb) => ipcRenderer.on('server-config-changed',(_, d) => cb(d)),
 
   // Storage manager

@@ -4959,6 +4959,420 @@ ipcMain.handle('delete-mod', (e, { serverId, modPath }) => {
   return { ok: true };
 });
 
+// ── Mod updates ─────────────────────────────────────────────────────────────
+// Omnex records the Modrinth version id of every mod it installs, so "is this
+// one outdated?" is a comparison rather than a guess: resolve the newest build
+// for this server's loader and Minecraft version, and see whether it is the one
+// already on disk.
+function modLoaderOf(server) { return server.mcType === 'quilt' ? 'quilt' : server.mcType; }
+
+// Modrinth is happy to be asked about several projects at once, but a server
+// with eighty mods should not open eighty sockets.
+async function mapLimited(items, limit, fn) {
+  const out = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  }));
+  return out;
+}
+
+ipcMain.handle('check-mod-updates', async (e, serverId) => {
+  const server = appData.servers.find(s => s.id === serverId);
+  if (!server?.installDir) return { ok: false, error: 'Server not found' };
+  const entries = Object.entries(server.modProjects || {});
+  if (!entries.length) return { ok: true, updates: [], checked: 0, errors: [] };
+
+  const loader = modLoaderOf(server);
+  const modsDir = modsDirFor(server);
+  const updates = [], errors = [];
+
+  await mapLimited(entries, 5, async ([pid, filename]) => {
+    // A mod the user deleted by hand is not an update candidate.
+    if (filename && !fs.existsSync(path.join(modsDir, filename))) return;
+    let v;
+    try { v = await resolveModVersion(pid, server.mcVersion, loader); }
+    catch (err) { errors.push(`${filename || pid}: ${err.message}`); return; }
+    // No build for this loader and Minecraft version is not an update — it
+    // usually means the mod has not caught up yet.
+    if (!v) return;
+    const file = (v.files || []).find(f => f.primary) || (v.files || [])[0];
+    const have = server.modVersions && server.modVersions[pid];
+    // The version id is the exact answer. Mods installed before Omnex started
+    // recording it fall back to comparing filenames, which is close enough.
+    const newer = have ? v.id !== have : !!(file && file.filename !== filename);
+    if (!newer) return;
+    updates.push({
+      projectId: pid,
+      current: filename,
+      latest: file ? file.filename : null,
+      versionNumber: v.version_number,
+      versionId: v.id,
+      datePublished: v.date_published || null,
+      name: filename ? filename.replace(/\.jar$/i, '') : pid,
+    });
+  });
+
+  // Only the handful with updates need a human-readable title, so fetch those.
+  await mapLimited(updates, 5, async u => {
+    try {
+      const proj = await fetchJSON(`https://api.modrinth.com/v2/project/${u.projectId}`);
+      if (proj && proj.title) u.name = proj.title;
+    } catch (err) {}
+  });
+
+  updates.sort((a, b) => a.name.localeCompare(b.name));
+  server.modUpdates = { at: Date.now(), count: updates.length };
+  saveData();
+  return { ok: true, updates, checked: entries.length, errors };
+});
+
+// Download the new jar before removing the old one, so a failed update leaves
+// the server with the mod it had rather than none at all.
+async function updateOneMod(server, projectId) {
+  const before = server.modProjects && server.modProjects[projectId];
+  const v = await resolveModVersion(projectId, server.mcVersion, modLoaderOf(server));
+  if (!v) throw new Error(`no ${modLoaderOf(server)} ${server.mcVersion} build`);
+  const after = await installResolvedMod(server, v, projectId);
+  if (before && before !== after) {
+    try { fs.unlinkSync(path.join(modsDirFor(server), before)); }
+    catch (err) {
+      // Both jars in mods/ means the loader refuses to start, so say so loudly.
+      log(server.id, 'warn', `Updated to ${after} but could not remove the old ${before}: ${err.message}`);
+    }
+  }
+  return { from: before, to: after };
+}
+
+ipcMain.handle('update-mod', async (e, { serverId, projectId }) => {
+  const server = appData.servers.find(s => s.id === serverId);
+  if (!server?.installDir) return { ok: false, error: 'Server not found' };
+  // Java holds every jar in mods/ open, so Windows will not let us replace them
+  // underneath a running server.
+  if (serverProcesses[serverId]) return { ok: false, error: 'Stop the server before updating its mods.' };
+  try {
+    const r = await updateOneMod(server, projectId);
+    log(serverId, 'success', `✔ Updated ${r.from || projectId} → ${r.to}`);
+    return { ok: true, ...r };
+  } catch (err) {
+    log(serverId, 'error', `Could not update ${projectId}: ${err.message}`);
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('update-all-mods', async (e, { serverId, projectIds }) => {
+  const server = appData.servers.find(s => s.id === serverId);
+  if (!server?.installDir) return { ok: false, error: 'Server not found' };
+  if (serverProcesses[serverId]) return { ok: false, error: 'Stop the server before updating its mods.' };
+  const ids = Array.isArray(projectIds) && projectIds.length
+    ? projectIds : Object.keys(server.modProjects || {});
+  const updated = [], failed = [];
+  for (const pid of ids) {
+    try { const r = await updateOneMod(server, pid); updated.push(r.to); }
+    catch (err) { failed.push(`${pid} (${err.message})`); }
+  }
+  if (updated.length) log(serverId, 'success', `✔ Updated ${updated.length} mod${updated.length !== 1 ? 's' : ''}`);
+  if (failed.length) log(serverId, 'warn', `${failed.length} could not be updated: ${failed.slice(0, 4).join(', ')}`);
+  server.modUpdates = { at: Date.now(), count: 0 };
+  saveData();
+  return { ok: true, updated, failed };
+});
+
+// ── Crash doctor ────────────────────────────────────────────────────────────
+// A server that dies on boot leaves the reason in its own output; the user just
+// has to know which of four hundred lines matters. Omnex already knows this
+// server's Java version, loader, Minecraft version, heap and mod list, so it
+// can usually say what went wrong in one sentence and offer the fix it already
+// has a button for.
+//
+// Every rule reads evidence and returns null or a diagnosis. A `fix` names an
+// action the renderer maps to something Omnex can genuinely do — never advice
+// it cannot carry out.
+
+// Java's class-file versions, so "class file version 65.0" can be reported as
+// the Java release a human recognises.
+const CLASS_FILE_JAVA = { 52: 8, 53: 9, 54: 10, 55: 11, 56: 12, 57: 13, 58: 14, 59: 15, 60: 16, 61: 17, 62: 18, 63: 19, 64: 20, 65: 21, 66: 22, 67: 23, 68: 24, 69: 25 };
+
+// Pull the evidence together: the console Omnex captured, plus Minecraft's own
+// crash report, which is far more precise than anything on stdout.
+function crashEvidence(server, serverId) {
+  const parts = [];
+  const hist = consoleHistory[serverId] || [];
+  parts.push(hist.slice(-300).map(l => l.text).join('\n'));
+  try {
+    const dir = path.join(server.installDir, 'crash-reports');
+    const newest = fs.readdirSync(dir)
+      .filter(f => /\.txt$/i.test(f))
+      .map(f => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.t - a.t)[0];
+    // Only if it belongs to the run that just died, not a report from last week.
+    if (newest && Date.now() - newest.t < 10 * 60 * 1000) {
+      parts.push(fs.readFileSync(path.join(dir, newest.f), 'utf8').slice(0, 24000));
+    }
+  } catch (err) {}
+  return parts.join('\n');
+}
+
+// Mods name themselves in Fabric and Forge dependency errors; quote the name
+// rather than making the user match an id against a filename.
+const modNameIn = line => {
+  const m = line.match(/Mod '([^']+)'/) || line.match(/mod id '([^']+)'/i) || line.match(/'([^']+)'/);
+  return m ? m[1] : null;
+};
+
+const CRASH_RULES = [
+  {
+    id: 'java-version',
+    find(t, server) {
+      // Fabric says exactly what it wanted and exactly what it got.
+      const m = t.match(/requires version (\d+)[\d.*+]* of ['"]?java['"]?[^\n]*?present:\s*(\d+)/i);
+      if (!m) return null;
+      const want = +m[1], have = +m[2];
+      const line = t.split('\n').find(l => /requires version \d+[\d.*+]* of ['"]?java/i.test(l)) || '';
+      const mod = modNameIn(line);
+      return {
+        title: `This server needs Java ${want}, but it is running Java ${have}`,
+        detail: (mod ? `${mod} pins Java ${want}. ` : `A mod pins Java ${want}. `) +
+          `Minecraft itself tolerates a newer Java, but mods do not — they ask for one exact release. ` +
+          `Omnex can download Java ${want} for this server without touching anything else you have installed.`,
+        fix: { label: `Install Java ${want}`, action: 'java' },
+      };
+    },
+  },
+  {
+    id: 'java-class-version',
+    find(t, server) {
+      const m = t.match(/class file version (\d+)\.\d+/);
+      if (!m || !/UnsupportedClassVersionError|more recent version of the Java Runtime/i.test(t)) return null;
+      const need = CLASS_FILE_JAVA[+m[1]];
+      const have = t.match(/this version of the Java Runtime only recognizes class file versions up to (\d+)/);
+      const haveJava = have ? CLASS_FILE_JAVA[+have[1]] : null;
+      return {
+        title: need ? `Something here was built for Java ${need}` : 'A file here needs a newer Java',
+        detail: `A jar on this server was compiled for a newer Java than the one running it` +
+          (haveJava ? `, which is Java ${haveJava}.` : '.') +
+          ` That is usually a mod built for a later Minecraft version than this server.`,
+        fix: need ? { label: `Install Java ${need}`, action: 'java' } : null,
+      };
+    },
+  },
+  {
+    id: 'out-of-memory',
+    find(t, server) {
+      if (!/java\.lang\.OutOfMemoryError|GC overhead limit exceeded/i.test(t)) return null;
+      let now = null;
+      try { now = serverRamInfo(server).mb; } catch (err) {}
+      const suggest = now ? Math.min(now * 2, 16384) : 4096;
+      return {
+        title: 'The server ran out of memory',
+        detail: (now ? `It is allowed ${now >= 1024 ? (now / 1024) + 'GB' : now + 'MB'} of RAM. ` : '') +
+          `Modded servers need far more than vanilla — a heavy pack wants 6GB or more, and a server that runs ` +
+          `out of memory will keep dying at the same point until it is given more.` +
+          (now ? ` Try ${suggest >= 1024 ? (suggest / 1024) + 'GB' : suggest + 'MB'}.` : ''),
+        fix: { label: 'Change the memory limit', action: 'ram', mb: suggest },
+      };
+    },
+  },
+  {
+    id: 'port-in-use',
+    find(t, server) {
+      if (!/FAILED TO BIND TO PORT|Address already in use|Perhaps a server is already running/i.test(t)) return null;
+      return {
+        title: `Port ${server.port} is already taken`,
+        detail: `Something else on this machine is already listening on port ${server.port} — most often ` +
+          `another copy of this server that did not shut down, or a second server set to the same port. ` +
+          `Either stop whatever is holding it, or give this server a different port.`,
+        fix: { label: 'Change the port', action: 'port' },
+      };
+    },
+  },
+  {
+    id: 'eula',
+    find(t) {
+      if (!/agree to the EULA|eula\.txt/i.test(t)) return null;
+      return {
+        title: "Minecraft's EULA has not been accepted",
+        detail: `Mojang requires every server to accept the Minecraft EULA before it will start. ` +
+          `Accepting it here writes eula=true into this server's eula.txt, exactly as editing the file by hand would.`,
+        fix: { label: 'Accept the Minecraft EULA', action: 'eula' },
+      };
+    },
+  },
+  {
+    id: 'missing-fabric-api',
+    find(t) {
+      if (!/requires (any version|version [^\s]+) of (fabric-?api|fabric)\b/i.test(t)) return null;
+      return {
+        title: 'Fabric API is missing',
+        detail: `Most Fabric mods are built on Fabric API, which is a separate download rather than part of ` +
+          `the loader. Without it they refuse to load and the server stops.`,
+        fix: { label: 'Install Fabric API', action: 'install', projectId: 'fabric-api' },
+      };
+    },
+  },
+  {
+    id: 'missing-dependency',
+    find(t) {
+      const lines = t.split('\n').filter(l =>
+        /requires (any version|version [^\s]+) of [^\s]+, which is missing/i.test(l) ||
+        /Missing or unsupported mandatory dependencies/i.test(l));
+      if (!lines.length) return null;
+      const missing = [...new Set(t.split('\n')
+        .map(l => l.match(/requires (?:any version|version [^\s]+) of ([^\s,]+), which is missing/i))
+        .filter(Boolean).map(m => m[1]))];
+      const askers = [...new Set(lines.map(modNameIn).filter(Boolean))];
+      return {
+        title: missing.length
+          ? `A mod needs something that is not installed: ${missing.slice(0, 3).join(', ')}`
+          : 'A mod is missing one of its dependencies',
+        detail: (askers.length ? `${askers.slice(0, 3).join(', ')} ` : 'A mod ') +
+          `will not load without ${missing.length ? missing.slice(0, 3).join(', ') : 'another mod'}. ` +
+          `Search for it in the Mods tab — installing from there pulls dependencies in automatically.`,
+        fix: { label: 'Open the Mods tab', action: 'mods' },
+      };
+    },
+  },
+  {
+    id: 'client-only-mod',
+    find(t) {
+      if (!/NoClassDefFoundError: net\/minecraft\/client|client-side only|ClientOnly|Cannot load a client[- ]only mod/i.test(t)) return null;
+      const m = t.match(/Mod '([^']+)'/) ||
+        t.match(/([A-Za-z0-9_.-]+\.jar)/);
+      return {
+        title: 'A client-only mod is installed on the server',
+        detail: (m ? `${m[1]} looks like ` : 'One of the mods here is ') +
+          `a mod meant for the game client, not a server. It reaches for code that only exists ` +
+          `client-side, so the server dies as soon as it loads. Removing it from mods/ fixes this.` +
+          ` (Installing from a .mrpack skips these automatically — this one was probably copied in by hand.)`,
+        fix: { label: 'Open the Mods tab', action: 'mods' },
+      };
+    },
+  },
+  {
+    id: 'duplicate-mods',
+    find(t) {
+      if (!/DuplicateModsFoundException|Duplicate mods? |found duplicate mods/i.test(t)) return null;
+      return {
+        title: 'The same mod is installed twice',
+        detail: `Two copies of one mod are in mods/, usually two versions of the same jar left side by side ` +
+          `after a manual update. The loader refuses to choose between them. Delete the older one.`,
+        fix: { label: 'Open the Mods tab', action: 'mods' },
+      };
+    },
+  },
+  {
+    id: 'wrong-mc-version',
+    find(t, server) {
+      const m = t.match(/requires version ([^\s]+) of minecraft[^\n]*?present:\s*([^\s!]+)/i);
+      if (!m) return null;
+      const line = t.split('\n').find(l => /requires version [^\s]+ of minecraft/i.test(l)) || '';
+      const mod = modNameIn(line);
+      return {
+        title: `A mod here is built for a different Minecraft version`,
+        detail: `${mod || 'A mod'} wants Minecraft ${m[1]}, but this server is ${m[2]}. ` +
+          `Either install the build of that mod made for ${m[2]}, or remove it.`,
+        fix: { label: 'Open the Mods tab', action: 'mods' },
+      };
+    },
+  },
+  {
+    id: 'loader-too-old',
+    find(t) {
+      const m = t.match(/requires version ([^\s]+) (?:or later )?of (fabricloader|forge|neoforge)/i);
+      if (!m) return null;
+      return {
+        title: `The ${m[2].replace('fabricloader', 'Fabric loader')} is older than a mod needs`,
+        detail: `A mod asks for ${m[2].replace('fabricloader', 'Fabric loader')} ${m[1]} or newer. ` +
+          `Reinstalling the server with a newer loader, or using an older build of that mod, will clear this.`,
+      };
+    },
+  },
+  {
+    id: 'mixin-failure',
+    find(t) {
+      const m = t.match(/Mixin apply(?:ing)? [^\n]*? failed[^\n]*?->\s*([^\s:]+)/) ||
+        t.match(/(MixinApplyError|MixinTransformerError)[^\n]*/);
+      if (!m) return null;
+      const owner = t.match(/mixins?\.([a-z0-9_]+)\.json/i);
+      return {
+        title: 'Two mods are patching the same thing and clashing',
+        detail: (owner ? `The conflict involves ${owner[1]}. ` : '') +
+          `A mixin failure means one mod could not apply its changes, usually because another mod changed ` +
+          `the same code first, or because a mod is built for a slightly different Minecraft version. ` +
+          `Removing the mod named above, or updating both, normally resolves it.`,
+        fix: { label: 'Check for mod updates', action: 'modupdates' },
+      };
+    },
+  },
+  {
+    id: 'corrupt-world',
+    find(t) {
+      if (!/Exception generating new chunk|ChunkLoadingException|Failed to load world|level\.dat.*(corrupt|EOF)|Unable to load the world/i.test(t)) return null;
+      return {
+        title: "This server's world could not be loaded",
+        detail: `The world data failed to read. That is usually a save interrupted by a hard shutdown or a ` +
+          `power cut. Restoring the most recent backup is the reliable fix — Omnex keeps them under Backups.`,
+        fix: { label: 'Open Backups', action: 'backups' },
+      };
+    },
+  },
+  {
+    id: 'java-missing',
+    find(t) {
+      if (!/is not recognized as an internal or external command|ENOENT[^\n]*java|Could not find or load main class/i.test(t)) return null;
+      return {
+        title: 'Java could not be started',
+        detail: `The Java runtime this server should use is missing or was moved. Omnex can fetch a fresh ` +
+          `copy for this server.`,
+        fix: { label: 'Repair Java', action: 'java' },
+      };
+    },
+  },
+];
+
+// Run the rules in order and return the first that matches; the list is ordered
+// so the specific, actionable causes win over the vague ones.
+function diagnoseCrash(server, evidence, code) {
+  if (!evidence || !evidence.trim()) return null;
+  for (const rule of CRASH_RULES) {
+    let d = null;
+    try { d = rule.find(evidence, server); } catch (err) { continue; }
+    if (d && d.title) return { id: rule.id, code, ...d };
+  }
+  return null;
+}
+
+// Expose it so the UI can ask again later ("why did this crash?") rather than
+// only catching the moment it happened.
+ipcMain.handle('diagnose-crash', (e, serverId) => {
+  const server = appData.servers.find(s => s.id === serverId);
+  if (!server) return { ok: false, error: 'Server not found' };
+  const d = diagnoseCrash(server, crashEvidence(server, serverId), null);
+  return { ok: true, diagnosis: d, last: server.lastCrash || null };
+});
+
+ipcMain.handle('clear-crash-diagnosis', (e, serverId) => {
+  const server = appData.servers.find(s => s.id === serverId);
+  if (server) { server.lastCrash = null; saveData(); }
+  return { ok: true };
+});
+
+// Accept the Minecraft EULA for one server — the same one-line file the server
+// writes itself, so this is exactly what editing it by hand would do.
+ipcMain.handle('accept-eula', (e, serverId) => {
+  const server = appData.servers.find(s => s.id === serverId);
+  if (!server?.installDir) return { ok: false, error: 'Server not found' };
+  try {
+    const p = path.join(server.installDir, 'eula.txt');
+    fs.writeFileSync(p, `#Accepted via Omnex on ${new Date().toUTCString()}\neula=true\n`);
+    log(serverId, 'success', '✔ Minecraft EULA accepted.');
+    return { ok: true };
+  } catch (err) { return { ok: false, error: err.message }; }
+});
+
 // ── tModLoader mods ─────────────────────────────────────────────────────────────
 // tModLoader mods are .tmod files that live in the server's Mods folder alongside an
 // enabled.json (a JSON array of enabled mod *internal* names). The server runs with
@@ -8310,16 +8724,36 @@ async function startServerById(id) {
       delete _lastPlayerCount[id]; delete _leaveWindow[id];
       const uptime = Math.round((Date.now() - startTime) / 1000);
       const intentional = proc._omnexIntentionalStop;
+      // A server that stops when nobody asked it to is worth explaining
+      // whatever exit code it used. Minecraft in particular prints "you need to
+      // agree to the EULA" and then exits 0, which is a clean exit by the
+      // letter and a failed start by any other measure.
+      const diag = intentional ? null : diagnoseCrash(server, crashEvidence(server, id), code);
+      const reportDiagnosis = () => {
+        if (!diag) return false;
+        log(id, 'error', `✖ ${diag.title}`);
+        log(id, 'warn', diag.detail);
+        logEvent(id, 'CRASH', `${diag.id}: ${diag.title}`);
+        const srv = appData.servers.find(s => s.id === id);
+        if (srv) { srv.lastCrash = { ...diag, at: Date.now(), uptime }; saveData(); }
+        emit('crash-diagnosis', { serverId: id, ...diag });
+        return true;
+      };
       if (code !== 0 && code !== null && !intentional) {
         // Crash detection — distinguish crash from intentional stop
         const isCrash = uptime < 30; // ran for less than 30 seconds = likely crash
         logEvent(id, 'CRASH', `exited with code ${code} after ${uptime}s`);
         log(id, 'error', `⚠ Server stopped unexpectedly (exit code ${code})`);
-        if (isCrash) {
+        // Say what actually went wrong, rather than listing what it might have
+        // been. The rules read this server's own output, so this runs whether
+        // the server died on boot or hours in — running out of memory, in
+        // particular, is something a server does after a long and happy run.
+        if (!isCrash) log(id, 'warn', `Server ran for ${uptime}s then exited with code ${code}.`);
+        if (reportDiagnosis()) {
+          // handled
+        } else if (isCrash) {
           log(id, 'error', `Server crashed after only ${uptime}s. Check the logs above for errors.`);
           log(id, 'warn',  'Common causes: wrong Java version, corrupted world, missing mods, port in use.');
-        } else {
-          log(id, 'warn', `Server ran for ${formatBytesNative(uptime).replace(' B','')}s then exited with code ${code}.`);
         }
         emit('server-crashed', { serverId:id, code, uptime, isCrash });
         notify('crash', {
@@ -8334,7 +8768,12 @@ async function startServerById(id) {
           ],
         });
       } else {
-        // Clean or intentional shutdown
+        // Clean or intentional shutdown — but an exit code of 0 is not proof
+        // the server did what was asked. If the doctor recognises a failure in
+        // its output, say so rather than calling it a clean stop.
+        if (!intentional && reportDiagnosis()) {
+          log(id, 'error', '⚠ The server shut itself down before it finished starting.');
+        }
         logEvent(id, 'STOP', `stopped cleanly after ${uptime}s (code ${code == null ? 'n/a' : code})`);
         notify('stop', {
           serverId: id,

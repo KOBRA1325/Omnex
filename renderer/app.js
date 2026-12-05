@@ -1418,6 +1418,7 @@ async function selectServer(id) {
   const bMap  = document.getElementById('tabBtnMap');   if (bMap)   bMap.style.display   = (isMc || isTerraria || isPal || isAsa) ? '' : 'none';
   const bPanel= document.getElementById('tabBtnPanel'); if (bPanel) bPanel.style.display = isFs ? '' : 'none';
   switchServerTab('console');
+  renderCrashBanner();   // whatever killed this server last time, if anything
   if (isMc || isTerraria || isPal || isAsa) loadActivity(id);
   const chatOut = document.getElementById('chatOutput');
   if (chatOut) chatOut.innerHTML = `<div class="empty-msg-sm" style="padding:12px">${isPal ? 'Send an announcement to all players. (Palworld can\'t relay players\' chat back.)' : 'No chat yet.'}</div>`;
@@ -3321,6 +3322,226 @@ async function renderInstalledMods(){
   } catch(e){list.innerHTML='<div class="empty-msg-sm">Could not load mods.</div>';}
 }
 
+// ── Crash doctor ─────────────────────────────────────────────────────────────
+// When a server dies, main.js reads its output and works out why. This shows
+// that answer where the user is already looking — above the console — with a
+// button wired to the fix Omnex can genuinely carry out.
+let _crashFix = null;
+
+function renderCrashBanner() {
+  const el = document.getElementById('crashBanner');
+  if (!el) return;
+  const s = getActive();
+  const c = s && s.lastCrash;
+  _crashFix = (c && c.fix) ? c.fix : null;
+  if (!c) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const when = c.at ? new Date(c.at).toLocaleString('en-US', { hour12: false }) : '';
+  el.style.display = 'block';
+  el.innerHTML = `
+    <div class="crash-head">
+      <span class="crash-icon">✖</span>
+      <span class="crash-title">${escapeHtml(c.title)}</span>
+      <button class="crash-dismiss" onclick="dismissCrash()" title="Dismiss">✕</button>
+    </div>
+    <div class="crash-detail">${escapeHtml(c.detail || '')}</div>
+    <div class="crash-actions">
+      ${_crashFix ? `<button class="crash-fix-btn" id="crashFixBtn" onclick="runCrashFix()">${escapeHtml(_crashFix.label)}</button>` : ''}
+      ${when ? `<span class="crash-when">${escapeHtml(when)}</span>` : ''}
+    </div>`;
+}
+
+async function dismissCrash() {
+  const s = getActive(); if (!s) return;
+  s.lastCrash = null;
+  renderCrashBanner();
+  try { await window.nexus.clearCrashDiagnosis(s.id); } catch (e) {}
+}
+
+// Each action maps to something Omnex already does. Nothing here offers a fix
+// the app cannot actually perform.
+async function runCrashFix() {
+  const fix = _crashFix, s = getActive();
+  if (!fix || !s) return;
+  const btn = document.getElementById('crashFixBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Working…'; }
+  try {
+    switch (fix.action) {
+      case 'java': {
+        showToast('☕', 'Getting the right Java for this server…');
+        const r = await window.nexus.checkJava({ serverId: s.id });
+        if (r && r.ok) { showToast('✅', `Java ${r.version || ''} ready — try starting the server again.`); await dismissCrash(); }
+        else showToast('⚠️', (r && r.error) || 'Could not set Java up automatically.');
+        break;
+      }
+      case 'ram':
+        // The slider lives in the server's settings, so open it there rather
+        // than changing the allocation behind the user's back.
+        await openConfigModal();
+        setTimeout(() => {
+          const sec = document.getElementById('mcRamSection');
+          if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 400);
+        break;
+      case 'port':
+        await openConfigModal();
+        break;
+      case 'eula': {
+        const r = await window.nexus.acceptEula(s.id);
+        if (r && r.ok) { showToast('✅', 'EULA accepted — the server can start now.'); await dismissCrash(); }
+        else showToast('⚠️', (r && r.error) || 'Could not write eula.txt');
+        break;
+      }
+      case 'install': {
+        showToast('⬇️', `Installing ${fix.projectId}…`);
+        const r = await window.nexus.installModWithDeps({ serverId: s.id, projectId: fix.projectId });
+        if (r && r.ok) { showToast('✅', 'Installed — try starting the server again.'); await dismissCrash(); }
+        else showToast('⚠️', (r && r.error) || 'Could not install it automatically.');
+        break;
+      }
+      case 'mods':
+        await openModManager();
+        break;
+      case 'modupdates':
+        await openModManager();
+        await checkModUpdates();
+        break;
+      case 'backups': {
+        const card = document.getElementById('backupCard');
+        if (card) {
+          const body = document.getElementById('backupCardBody');
+          if (body && getComputedStyle(body).display === 'none') toggleCard('backupCard');
+          card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        await renderBackupCard();
+        break;
+      }
+      default:
+        showToast('ℹ️', 'Nothing automatic for this one — see the console above.');
+    }
+  } catch (e) {
+    showToast('⚠️', e.message || 'That did not work');
+  } finally {
+    if (btn && document.body.contains(btn)) { btn.disabled = false; btn.textContent = fix.label; }
+  }
+}
+
+// ── Mod updates ──────────────────────────────────────────────────────────────
+// Omnex records the Modrinth version id of every mod it installs, so this asks
+// a question with an exact answer rather than comparing filenames and hoping.
+let _modUpdates = [];
+
+async function checkModUpdates() {
+  const s = getActive(); if (!s) return;
+  const panel = document.getElementById('modUpdatePanel');
+  const btn = document.getElementById('btnCheckModUpdates');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Checking…'; }
+  if (panel) {
+    panel.style.display = 'block';
+    panel.innerHTML = '<div class="mod-update-note">Asking Modrinth about your installed mods…</div>';
+  }
+  try {
+    const r = await window.nexus.checkModUpdates(s.id);
+    if (!r || !r.ok) throw new Error((r && r.error) || 'Update check failed');
+    _modUpdates = r.updates || [];
+    renderModUpdates(r);
+  } catch (e) {
+    if (panel) panel.innerHTML = `<div class="mod-update-note">Could not check for updates: ${escapeHtml(e.message)}</div>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🔄 Updates'; }
+  }
+}
+
+// Modrinth version labels carry whatever the author felt like typing, often
+// with the Minecraft version and loader baked in ("mc1.21.1-0.15.4-fabric").
+// The server already knows both, so strip them and show the part that changed.
+function prettyModVersion(v, s) {
+  let out = String(v || '').trim();
+  if (s && s.mcVersion) {
+    out = out.replace(new RegExp('[-_+]?mc' + s.mcVersion.replace(/\./g, '\\.') + '[-_+]?', 'ig'), '')
+             .replace(new RegExp('[-_+]?' + s.mcVersion.replace(/\./g, '\\.') + '[-_+]?', 'g'), '');
+  }
+  out = out.replace(/[-_+]?(fabric|forge|neoforge|quilt)[-_+]?/ig, '').replace(/^[-_+.]+|[-_+.]+$/g, '');
+  return out || String(v || '');
+}
+
+function renderModUpdates(r) {
+  const panel = document.getElementById('modUpdatePanel');
+  if (!panel) return;
+  const s = getActive();
+  const errs = (r.errors || []).length
+    ? `<div class="mod-update-note">${r.errors.length} mod${r.errors.length !== 1 ? 's' : ''} could not be checked.</div>`
+    : '';
+  if (!_modUpdates.length) {
+    panel.style.display = 'block';
+    panel.innerHTML =
+      `<div class="mod-update-note">✔ All ${r.checked} mod${r.checked !== 1 ? 's' : ''} are up to date.</div>${errs}`;
+    return;
+  }
+  // Mods cannot be swapped while Java holds the jars open.
+  const running = s && s.status === 'online';
+  panel.style.display = 'block';
+  panel.innerHTML = `
+    <div class="mod-update-head">
+      <span>${_modUpdates.length} update${_modUpdates.length !== 1 ? 's' : ''} available</span>
+      <button class="mod-update-all" onclick="updateAllMods()" ${running ? 'disabled' : ''}>Update all</button>
+    </div>
+    ${running ? '<div class="mod-update-note">Stop the server first — its mod files are in use while it runs.</div>' : ''}
+    ${_modUpdates.map(u => `
+      <div class="mod-update-row" id="modupd-${escapeHtml(u.projectId)}">
+        <div class="mod-update-name" title="${escapeHtml(u.current)} → ${escapeHtml(u.latest || '')}">${escapeHtml(u.name)}</div>
+        <div class="mod-update-ver">→ ${escapeHtml(prettyModVersion(u.versionNumber, s))}</div>
+        <button class="mod-update-btn" onclick="applyModUpdate('${escapeHtml(u.projectId)}')" ${running ? 'disabled' : ''}>Update</button>
+      </div>`).join('')}
+    ${errs}`;
+}
+
+async function applyModUpdate(projectId) {
+  const s = getActive(); if (!s) return;
+  const row = document.getElementById('modupd-' + projectId);
+  const btn = row && row.querySelector('.mod-update-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  try {
+    const r = await window.nexus.updateMod(s.id, projectId);
+    if (r && r.ok) {
+      if (row) row.remove();
+      _modUpdates = _modUpdates.filter(u => u.projectId !== projectId);
+      showToast('✅', `Updated to ${r.to}`);
+      await renderInstalledMods();
+      if (!_modUpdates.length) {
+        const panel = document.getElementById('modUpdatePanel');
+        if (panel) panel.innerHTML = '<div class="mod-update-note">✔ Everything is up to date.</div>';
+      }
+    } else {
+      showToast('⚠️', (r && r.error) || 'Update failed');
+      if (btn) { btn.disabled = false; btn.textContent = 'Update'; }
+    }
+  } catch (e) {
+    showToast('⚠️', e.message || 'Update failed');
+    if (btn) { btn.disabled = false; btn.textContent = 'Update'; }
+  }
+}
+
+async function updateAllMods() {
+  const s = getActive(); if (!s || !_modUpdates.length) return;
+  const panel = document.getElementById('modUpdatePanel');
+  const ids = _modUpdates.map(u => u.projectId);
+  if (panel) panel.innerHTML = `<div class="mod-update-note">Updating ${ids.length} mod${ids.length !== 1 ? 's' : ''}…</div>`;
+  try {
+    const r = await window.nexus.updateAllMods(s.id, ids);
+    if (!r || !r.ok) throw new Error((r && r.error) || 'Update failed');
+    _modUpdates = [];
+    const failed = (r.failed || []).length;
+    if (panel) {
+      panel.innerHTML = `<div class="mod-update-note">✔ Updated ${(r.updated || []).length} mod${(r.updated || []).length !== 1 ? 's' : ''}.` +
+        (failed ? ` ${failed} could not be updated.` : '') + '</div>';
+    }
+    showToast('✅', `Updated ${(r.updated || []).length} mod${(r.updated || []).length !== 1 ? 's' : ''}`);
+    await renderInstalledMods();
+  } catch (e) {
+    if (panel) panel.innerHTML = `<div class="mod-update-note">${escapeHtml(e.message)}</div>`;
+  }
+}
+
 async function searchMods(){
   const s=getActive(); if(!s) return;
   const grid=document.getElementById('modSearchResults'); if(!grid) return;
@@ -4563,7 +4784,7 @@ async function init(){
   appendLog('dim','Omnex ready. Select or add a server to begin.');
 }
 function wireEvents(){
-  ['console-line','server-stopped','server-added','server-removed','server-status','install-complete','install-error','backup-created','console-progress','server-crashed','players-updated','settings-changed','app-update','update-status'].forEach(ch=>{try{window.nexus.removeAllListeners(ch);}catch(e){}});
+  ['console-line','server-stopped','server-added','server-removed','server-status','install-complete','install-error','backup-created','console-progress','server-crashed','crash-diagnosis','players-updated','settings-changed','app-update','update-status'].forEach(ch=>{try{window.nexus.removeAllListeners(ch);}catch(e){}});
   window.nexus.onConsoleLine(({serverId,type,text,ts})=>{if(serverId===activeId) appendLog(type,text,ts);});
   window.nexus.onActivity(({serverId,entry})=>{ if(serverId===activeId) appendActivity(entry); });
   window.nexus.onChatMessage(({serverId,name,msg,ts})=>{ if(serverId===activeId) appendChat(name||'', msg, ts?new Date(ts).toLocaleTimeString('en-US',{hour12:false}):undefined); });
@@ -4607,6 +4828,13 @@ function wireEvents(){
   window.nexus.onPlayersUpdated(({serverId,players})=>{const s=servers.find(sv=>sv.id===serverId);if(s)s.players=players;if(serverId===activeId){renderPlayerList(players);const el=document.getElementById('statPlayers');if(el)el.textContent=players.length>0?String(players.length):'0';}});
   window.nexus.onSettingsChanged(settings=>{appSettings=settings;applySettingsToUI();if(settings.consoleFontSize){const o=document.getElementById('consoleOutput');if(o)o.style.fontSize=settings.consoleFontSize+'px';}});
   window.nexus.onServerCrashed(({serverId,code})=>{const s=servers.find(sv=>sv.id===serverId);if(s)s.status='crashed';if(serverId===activeId)renderHeader();showToast('💥',`${s?.name||'Server'} crashed (code ${code})`);if(currentView==='dashboard')renderDashboard();});
+  // The crash doctor's verdict arrives separately — main.js has to read the
+  // server's output (and its crash report) before it can say anything useful.
+  window.nexus.onCrashDiagnosis(d => {
+    const s = servers.find(sv => sv.id === d.serverId);
+    if (s) s.lastCrash = { ...d, at: Date.now() };
+    if (d.serverId === activeId) renderCrashBanner();
+  });
   window.nexus.onAppUpdate(({latest, url})=>{ showUpdateBanner(latest, url); });
   window.nexus.onUpdateStatus(d=>handleUpdateStatus(d));
   window.nexus.onBackupCreated(({serverId})=>{ if(serverId===activeId){ renderBackupCard(); showToast('💾','Backup created'); } });
