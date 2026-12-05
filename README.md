@@ -49,9 +49,12 @@ endorsed, or sponsored by any game publisher.
 
 ## Support
 
-For issues, feature requests, or general questions, contact
-support@layerlineprinting.com or open an issue on the support portal.
+For issues, feature requests, or general questions, open an issue at
+https://github.com/KOBRA1325/Omnex/issues — the in-app "Report a Bug"
+button goes to the same place and fills in your version for you.
 
 ---
 
-© 2025 Layerline Printing. All rights reserved.
+Omnex is a product of **Embercoil Studios**.
+
+© 2025–2026 Embercoil Studios. All rights reserved.

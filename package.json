@@ -4,8 +4,8 @@
   "description": "Omnex - Game Server Manager",
   "main": "main.js",
   "author": {
-    "name": "Layerline Printing",
-    "email": "support@layerlineprinting.com"
+    "name": "Embercoil Studios",
+    "url": "https://embercoilstudios.com"
   },
   "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://github.com/KOBRA1325/omnex",
@@ -36,9 +36,9 @@
     "electron-builder": "^24.13.3"
   },
   "build": {
-    "appId": "com.layerline.omnex",
+    "appId": "com.embercoilstudios.omnex",
     "productName": "Omnex",
-    "copyright": "Copyright © 2025 Layerline Printing",
+    "copyright": "Copyright © 2025–2026 Embercoil Studios",
     "publish": [
       {
         "provider": "github",
