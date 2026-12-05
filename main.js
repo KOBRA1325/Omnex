@@ -963,6 +963,13 @@ ipcMain.handle('delete-schedule', (e,id) => { appData.schedules=appData.schedule
 
 // ── Minecraft version/type fetching ──────────────────────────────────────────
 // Compare two "1.x.y" version strings, newest first.
+// Minecraft dropped the leading "1." in 2026: 1.21.11 was followed by 26.1, so
+// filtering version lists on startsWith('1.') hid the entire 26.x line. A release
+// id is plain dot-separated numbers in either shape, and testing for that also
+// rejects the snapshots, pre-releases and release candidates that sit alongside
+// them in the Mojang, Paper and Fabric feeds — 26.3-rc-3, 1.21.2-pre1, 23w13a.
+const isMcRelease = v => /^\d+(\.\d+)*$/.test(String(v).trim());
+
 function cmpMcVersionDesc(a, b) {
   const pa = String(a).split('.').map(n => parseInt(n, 10) || 0);
   const pb = String(b).split('.').map(n => parseInt(n, 10) || 0);
@@ -972,9 +979,9 @@ function cmpMcVersionDesc(a, b) {
 ipcMain.handle('get-minecraft-versions', async () => {
   try {
     const manifest = await fetchJSON('https://launchermeta.mojang.com/mc/game/version_manifest.json');
-    // Only proper 1.x.x releases — filter out any snapshots or non-standard versions
+    // Releases only — no snapshots or non-standard ids. Mojang lists newest first.
     const releases = manifest.versions
-      .filter(v => v.type === 'release' && v.id.startsWith('1.'))
+      .filter(v => v.type === 'release' && isMcRelease(v.id))
       .map(v => v.id);
     return { ok:true, versions: releases };
   } catch(e) { return { ok:false, versions:[] }; }
@@ -986,7 +993,7 @@ ipcMain.handle('get-paper-versions', async () => {
     const data = await fetchJSON('https://fill.papermc.io/v3/projects/paper');
     const all = [];
     for (const arr of Object.values(data.versions || {})) {
-      for (const v of (arr || [])) if (String(v).startsWith('1.') && !/-(rc|pre|snapshot)/i.test(v)) all.push(v);
+      for (const v of (arr || [])) if (isMcRelease(v)) all.push(v);
     }
     all.sort(cmpMcVersionDesc);
     return { ok:true, versions: all };
@@ -997,7 +1004,7 @@ ipcMain.handle('get-forge-versions', async () => {
   try {
     const data = await fetchJSON('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json');
     const versions = [...new Set(Object.keys(data.promos || {}).map(k => k.replace(/-(latest|recommended)$/i, '')))]
-      .filter(v => v.startsWith('1.'));
+      .filter(isMcRelease);
     versions.sort(cmpMcVersionDesc);
     return { ok:true, versions };
   } catch(e) { return { ok:false, versions:[] }; }
@@ -2636,18 +2643,18 @@ function findMinecraftJar(dir) {
 async function installVanilla(serverId, installDir, version) {
   const manifest = await fetchJSON('https://launchermeta.mojang.com/mc/game/version_manifest.json');
 
-  // Only consider proper release versions that start with 1.
-  const releases = manifest.versions.filter(v => v.type === 'release' && v.id.startsWith('1.'));
+  // Proper releases only — no snapshots or pre-releases.
+  const releases = manifest.versions.filter(v => v.type === 'release' && isMcRelease(v.id));
 
   let ver;
   if (!version || version === 'latest') {
-    ver = releases[0]?.id; // Most recent proper 1.x release
+    ver = releases[0]?.id; // Mojang lists newest first
   } else {
     ver = version;
   }
 
   if (!ver) throw new Error('Could not determine Minecraft version');
-  if (!ver.startsWith('1.')) throw new Error(`Invalid version "${ver}" - expected a 1.x.x release`);
+  if (!isMcRelease(ver)) throw new Error(`Invalid version "${ver}" — expected a release like 1.21.11 or 26.3`);
 
   const vInfo = manifest.versions.find(v => v.id === ver);
   if (!vInfo) throw new Error(`Version ${ver} not found in manifest`);
@@ -2673,7 +2680,7 @@ async function installPaper(serverId, installDir, version) {
     const data = await fetchJSON('https://fill.papermc.io/v3/projects/paper');
     const all = [];
     for (const arr of Object.values(data.versions || {})) {
-      for (const v of (arr || [])) if (String(v).startsWith('1.') && !/-(rc|pre|snapshot)/i.test(v)) all.push(v);
+      for (const v of (arr || [])) if (isMcRelease(v)) all.push(v);
     }
     all.sort(cmpMcVersionDesc);
     ver = all[0];
