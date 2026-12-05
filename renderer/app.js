@@ -1707,6 +1707,11 @@ async function removeCurrentServer() {
 // ── Add Server Modal ──────────────────────────────────────────────────────────
 function openAddModal() {
   selectedGame = GAMES[0]; selectedMcType = 'vanilla'; selectedTerrariaType = 'vanilla'; addModalMode = 'install';
+  // Drop any pack chosen last time, and put the version picker back.
+  _mrpack = null;
+  const vRow = document.getElementById('mcVersionRow'); if (vRow) vRow.style.display = '';
+  const pRow = document.getElementById('mrpackRow');   if (pRow) pRow.style.display = 'none';
+  const pHost = document.getElementById('mrpackPicked'); if (pHost) pHost.innerHTML = '';
   renderGameGrid();
   const nameInput = document.getElementById('newSrvName');
   const portInput = document.getElementById('newSrvPort');
@@ -1763,7 +1768,56 @@ function updateMcVisibility() {
 function pickMcType(type) {
   selectedMcType = type;
   document.querySelectorAll('#mcTypeGrid .mc-type-btn').forEach(b => b.classList.toggle('active', b.dataset.type===type));
+  // A .mrpack carries its own loader and Minecraft version, so the version
+  // picker gives way to the pack's own details.
+  const isPack = type === 'mrpack';
+  const verRow = document.getElementById('mcVersionRow');
+  const packRow = document.getElementById('mrpackRow');
+  if (verRow)  verRow.style.display  = isPack ? 'none' : '';
+  if (packRow) packRow.style.display = isPack ? '' : 'none';
+  if (isPack) { if (!_mrpack) chooseMrpack(); updateInstallInfo(); return; }
+  _mrpack = null;
   loadMcVersions(); // version list differs per type (vanilla/paper/fabric)
+  updateInstallInfo();
+}
+
+// ── Install from a Modrinth modpack ──────────────────────────────────────────
+// The pack is read up front so the dialog can show what it actually contains
+// before anything is downloaded.
+let _mrpack = null;
+async function chooseMrpack() {
+  const host = document.getElementById('mrpackPicked');
+  if (host) host.innerHTML = '<span style="font-size:11px;color:var(--text-dim)">Reading pack…</span>';
+  let r;
+  try { r = await window.nexus.readMrpack(); }
+  catch (e) { r = { ok: false, error: e.message }; }
+
+  if (!r || !r.ok) {
+    _mrpack = null;
+    if (host) {
+      host.innerHTML = (r && r.canceled)
+        ? `<button class="btn-modal-cancel" style="font-size:11px;padding:7px 12px" onclick="chooseMrpack()">📦 Choose a .mrpack file…</button>`
+        : `<div style="font-size:11px;color:var(--red,#ff3b5c);margin-bottom:6px">${escapeHtml((r && r.error) || 'Could not read that pack')}</div>
+           <button class="btn-modal-cancel" style="font-size:11px;padding:7px 12px" onclick="chooseMrpack()">📦 Choose another file…</button>`;
+    }
+    updateInstallInfo();
+    return;
+  }
+
+  _mrpack = r;
+  // Name the server after the pack unless the user already typed something.
+  const nameEl = document.getElementById('newSrvName');
+  if (nameEl && !nameEl.value.trim()) nameEl.value = r.name;
+  if (host) {
+    host.innerHTML = `
+      <div style="font-size:12px;color:var(--text-bright);font-weight:600">${escapeHtml(r.name)}</div>
+      <div style="font-size:11px;color:var(--text-dim);margin-top:3px">
+        ${escapeHtml(r.mcType)} ${escapeHtml(r.mcVersion)} ·
+        ${r.fileCount} mod${r.fileCount !== 1 ? 's' : ''}${r.overrideCount ? ` + ${r.overrideCount} bundled file${r.overrideCount !== 1 ? 's' : ''}` : ''}
+      </div>
+      ${r.note ? `<div style="font-size:10px;color:var(--yellow);margin-top:4px">${escapeHtml(r.note)}</div>` : ''}
+      <button class="btn-modal-cancel" style="font-size:11px;padding:5px 10px;margin-top:7px" onclick="chooseMrpack()">Choose a different pack</button>`;
+  }
   updateInstallInfo();
 }
 function pickTerrariaType(type) {
@@ -1779,6 +1833,10 @@ function updateInstallInfo() {
   const countNote = existing.length > 0 ? ` You already have ${existing.length} ${g.name} server${existing.length>1?'s':''} — this will create a new one.` : '';  const el = document.getElementById('installInfoText'); if(!el) return;
   const info = g.importOnly
     ? `${g.name} is import-only — install its dedicated server from your own account, then use the Import tab to add it. Omnex can't download it automatically.`
+    : (g.name === 'Minecraft' && selectedMcType === 'mrpack')
+    ? (_mrpack
+        ? `Omnex will install ${_mrpack.mcType} ${_mrpack.mcVersion}, then fetch this pack's ${_mrpack.fileCount} mod${_mrpack.fileCount!==1?'s':''} from Modrinth${_mrpack.overrideCount?` and unpack ${_mrpack.overrideCount} file${_mrpack.overrideCount!==1?'s':''} it carries itself`:''}. Client-only mods are skipped.`
+        : `Choose a .mrpack file — the pack decides the loader and Minecraft version, and Omnex installs both along with its mods.`)
     : g.name === 'FiveM'
     ? `Omnex will download the recommended FXServer build + default resources (no Steam/account needed). You'll need a FREE Cfx.re license key from keymaster.fivem.net — add it in Config, then Start. RP frameworks (QBCore/ESX) are add-ons you install after.`
     : g.name === 'Arma Reforger'
@@ -1811,17 +1869,32 @@ async function installServer() {
   const btn  = document.getElementById('btnInstall'); if(btn) { btn.disabled=true; btn.textContent='Installing...'; }  // Note: If Steam Guard times out, the user needs to approve in their Steam Mobile app
   // within 30 seconds of the install starting
   let mcVersion = 'latest';
+  let mcType = selectedMcType;
+  let mrpackPath;
   if (selectedGame.name === 'Minecraft') {
-    try {
-      const verEl = document.getElementById('mcVersionSelect');
-      if (verEl) mcVersion = verEl.value || 'latest';
-    } catch(e) {}
+    if (selectedMcType === 'mrpack') {
+      // The pack decides the loader and the version; "mrpack" is only a choice
+      // in the dialog, never a value the rest of Omnex sees.
+      if (!_mrpack) {
+        if (btn) { btn.disabled = false; btn.textContent = '⬇ Install Server'; }
+        showToast('⚠️', 'Choose a .mrpack file first');
+        return;
+      }
+      mcType = _mrpack.mcType;
+      mcVersion = _mrpack.mcVersion;
+      mrpackPath = _mrpack.path;
+    } else {
+      try {
+        const verEl = document.getElementById('mcVersionSelect');
+        if (verEl) mcVersion = verEl.value || 'latest';
+      } catch(e) {}
+    }
   }
   // Close modal immediately - install runs in background
   closeAddModal();
   showToast('⬇️', `Installing ${name}... watch the console`);
   try {
-    const result = await window.nexus.installServer({ name, port, game: selectedGame.name, icon: selectedGame.icon, fallback: selectedGame.fallback, mcType: selectedMcType, mcVersion, terrariaType: selectedTerrariaType });
+    const result = await window.nexus.installServer({ name, port, game: selectedGame.name, icon: selectedGame.icon, fallback: selectedGame.fallback, mcType, mcVersion, mrpackPath, terrariaType: selectedTerrariaType });
     if (!result.ok) showToast('❌', result.error||'Install failed');
   } catch(err) { showToast('❌', err.message); }
   if(btn){btn.disabled=false; btn.textContent='⬇ Install Server';}

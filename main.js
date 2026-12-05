@@ -2559,6 +2559,18 @@ async function installMinecraft(serverId, installDir, config) {
     saveData();
   }
 
+  // A .mrpack install is the loader install above plus the pack's own files.
+  // It runs here, after the loader is in place and before server.properties,
+  // so the pack may ship its own.
+  if (config.mrpackPath) {
+    try {
+      await applyMrpack(serverId, installDir, config.mrpackPath);
+    } catch (err) {
+      log(serverId, 'error', `Modpack import failed: ${err.message}`);
+      throw err;
+    }
+  }
+
   // Write eula + server.properties if not already there
   const eulaPath = path.join(installDir,'eula.txt');
   if (!fs.existsSync(eulaPath)) fs.writeFileSync(eulaPath,'eula=true\n');
@@ -4626,6 +4638,257 @@ ipcMain.handle('export-modpack', async (e, { serverId }) => {
 
   return { ok: true, path: res.filePath, linked: files.length, bundled: unresolved.length, loaderVersion };
 });
+
+// ── Import a Modrinth modpack (.mrpack) ──────────────────────────────────────
+// The counterpart to the export above. A .mrpack names most of its mods as
+// Modrinth downloads rather than carrying them, so importing is: read the
+// index, install the loader it pins, fetch the files it lists, then unpack
+// whatever the pack ships itself under overrides/.
+//
+// A .mrpack is a file from the internet and nothing inside it is trusted:
+// every path is proved to land inside the server folder before anything is
+// written, every download host is checked against Modrinth's own allowlist on
+// each redirect hop, and every downloaded file is checked against the hash the
+// index declares. (That last one catches corruption and interference in
+// transit; it cannot vouch for a pack whose author is hostile, since they
+// control the hash too. Importing a pack is the same act of trust as dropping
+// its jars into mods/ by hand.)
+
+// Omnex writes zips (zipBuffer, above) but had no way to read one. Pulling in a
+// dependency for sixty lines of central-directory parsing is not worth it.
+function zipEntries(buf) {
+  // The end-of-central-directory record sits at the end, behind an optional
+  // comment of up to 64KB, so scan backwards for its signature.
+  let eocd = -1;
+  const floor = Math.max(0, buf.length - 22 - 0xFFFF);
+  for (let i = buf.length - 22; i >= floor; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('Not a zip archive — no end-of-central-directory record.');
+  const count = buf.readUInt16LE(eocd + 10);
+  if (count === 0xFFFF || buf.readUInt32LE(eocd + 16) === 0xFFFFFFFF) {
+    throw new Error('Zip64 archives are not supported.');
+  }
+  let p = buf.readUInt32LE(eocd + 16);
+  const entries = [];
+  for (let i = 0; i < count; i++) {
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) {
+      throw new Error('Damaged archive — bad central directory entry.');
+    }
+    const nameLen = buf.readUInt16LE(p + 28);
+    entries.push({
+      name:     buf.toString('utf8', p + 46, p + 46 + nameLen),
+      method:   buf.readUInt16LE(p + 10),
+      compSize: buf.readUInt32LE(p + 20),
+      size:     buf.readUInt32LE(p + 24),
+      offset:   buf.readUInt32LE(p + 42),
+    });
+    p += 46 + nameLen + buf.readUInt16LE(p + 30) + buf.readUInt16LE(p + 32);
+  }
+  return entries;
+}
+
+function zipReadEntry(buf, entry) {
+  if (buf.readUInt32LE(entry.offset) !== 0x04034b50) {
+    throw new Error('Damaged archive — bad local header for ' + entry.name);
+  }
+  // The local header's own name/extra lengths are authoritative here; they can
+  // differ from the central directory's.
+  const start = entry.offset + 30 + buf.readUInt16LE(entry.offset + 26) + buf.readUInt16LE(entry.offset + 28);
+  const raw = buf.subarray(start, start + entry.compSize);
+  if (entry.method === 0) return Buffer.from(raw);
+  if (entry.method === 8) return zlib.inflateRawSync(raw);
+  throw new Error(`Unsupported compression (method ${entry.method}) in ${entry.name}`);
+}
+
+// Modrinth's format restricts pack downloads to these hosts. objects.github-
+// usercontent.com is where github.com release links redirect to.
+const MRPACK_HOSTS = new Set([
+  'cdn.modrinth.com', 'github.com', 'raw.githubusercontent.com',
+  'objects.githubusercontent.com', 'gitlab.com',
+]);
+
+// Modrinth names loaders differently from Omnex's mcType. This is MRPACK_LOADER_KEY
+// read the other way, and quilt maps to fabric because Omnex has no quilt installer.
+const MRPACK_TO_MCTYPE = { 'fabric-loader': 'fabric', 'quilt-loader': 'fabric', forge: 'forge', neoforge: 'neoforge' };
+
+// Everything written during an import goes through this. A pack controls both
+// its index paths and its zip entry names, and either could try to climb out of
+// the server folder with "../" or an absolute path.
+function safeServerPath(root, rel) {
+  // Deliberately not trimmed as a whole: that would strip a trailing space off
+  // the last segment and hide exactly the collision the segment check catches.
+  const cleaned = String(rel || '').replace(/\\/g, '/');
+  // Pack paths are always relative to the server folder. An absolute one —
+  // POSIX, UNC or drive-letter — is malformed, so refuse it rather than
+  // quietly remapping it inside the folder: the caller then reports the file
+  // as failed instead of silently not installing what the pack asked for.
+  if (!cleaned || cleaned.startsWith('/') || /^[A-Za-z]:/.test(cleaned)) return null;
+  // Windows strips trailing dots and spaces from a name, so "a.jar " and
+  // "a.jar" land on the same file — a way to overwrite a mod that is already
+  // there. No real pack emits those, nor "." or "..", nor an empty segment.
+  const bad = seg => seg === '' || seg === '.' || seg === '..' ||
+    seg !== seg.trim() || seg.endsWith('.');
+  if (cleaned.split('/').some(bad)) return null;
+  const full = path.resolve(root, cleaned);
+  const base = path.resolve(root);
+  return (full === base || full.startsWith(base + path.sep)) ? full : null;
+}
+
+// Fetch with the allowlist enforced on every hop, rather than only on the URL
+// the pack names — an open redirect on an allowed host would otherwise be a way
+// to pull from anywhere.
+function downloadAllowlisted(url, dest) {
+  return new Promise((resolve, reject) => {
+    const attempt = (u, hops) => {
+      if (hops > 10) return reject(new Error('Too many redirects'));
+      let host;
+      try { host = new URL(u).hostname.toLowerCase(); } catch (e) { return reject(new Error('Bad download URL')); }
+      if (!MRPACK_HOSTS.has(host)) {
+        return reject(new Error(`Refusing to download from ${host} — not a host Modrinth packs may use.`));
+      }
+      https.get(u, { headers: { 'User-Agent': 'Omnex/1.0', Accept: '*/*' } }, res => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          res.resume();
+          return attempt(new URL(res.headers.location, u).href, hops + 1);
+        }
+        if (res.statusCode !== 200) { res.resume(); return reject(new Error(`HTTP ${res.statusCode}`)); }
+        const file = fs.createWriteStream(dest);
+        res.pipe(file);
+        file.on('finish', () => file.close(() => resolve()));
+        file.on('error', reject);
+        res.on('error', reject);
+      }).on('error', reject);
+    };
+    attempt(url, 0);
+  });
+}
+
+function fileHash(filePath, algo) {
+  const crypto = require('crypto');
+  return crypto.createHash(algo).update(fs.readFileSync(filePath)).digest('hex');
+}
+
+// Read the index without applying anything — this is what the Add Server dialog
+// shows before the user commits to installing.
+function readMrpack(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const entries = zipEntries(buf);
+  const idx = entries.find(e => e.name === 'modrinth.index.json');
+  if (!idx) throw new Error('Not a Modrinth modpack — modrinth.index.json is missing.');
+  let index;
+  try { index = JSON.parse(zipReadEntry(buf, idx).toString('utf8')); }
+  catch (e) { throw new Error('modrinth.index.json is not valid JSON.'); }
+  if (index.formatVersion !== 1) throw new Error(`Unsupported pack format version ${index.formatVersion}.`);
+  if (index.game && index.game !== 'minecraft') throw new Error(`This pack is for ${index.game}, not Minecraft.`);
+
+  const deps = index.dependencies || {};
+  const loaderKey = Object.keys(MRPACK_TO_MCTYPE).find(k => deps[k]);
+  return {
+    buf, entries, index,
+    name:          index.name || path.basename(filePath, '.mrpack'),
+    mcVersion:     deps.minecraft || null,
+    loaderKey:     loaderKey || null,
+    mcType:        loaderKey ? MRPACK_TO_MCTYPE[loaderKey] : 'vanilla',
+    loaderVersion: loaderKey ? deps[loaderKey] : null,
+    fileCount:     (index.files || []).length,
+    overrideCount: entries.filter(e => /^(server-)?overrides\/.+[^/]$/.test(e.name)).length,
+  };
+}
+
+// One line for the dialog, so the user sees what they picked.
+const index_summary = p =>
+  `${p.name} · ${p.mcType} ${p.mcVersion} · ${p.fileCount} mod${p.fileCount !== 1 ? 's' : ''}` +
+  (p.overrideCount ? ` + ${p.overrideCount} bundled file${p.overrideCount !== 1 ? 's' : ''}` : '');
+
+ipcMain.handle('read-mrpack', async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose a Modrinth modpack',
+    filters: [{ name: 'Modrinth modpack', extensions: ['mrpack'] }],
+    properties: ['openFile'],
+  });
+  if (res.canceled || !res.filePaths?.length) return { ok: false, canceled: true };
+  try {
+    const p = readMrpack(res.filePaths[0]);
+    if (!p.mcVersion) return { ok: false, error: 'This pack does not say which Minecraft version it needs.' };
+    // Omnex has no Quilt installer. Quilt runs Fabric mods, so Fabric is the
+    // right substitute — but say so rather than swapping it silently.
+    const note = p.loaderKey === 'quilt-loader'
+      ? 'This is a Quilt pack. Omnex will install it on Fabric, which runs the same mods.'
+      : null;
+    return {
+      ok: true, path: res.filePaths[0], name: p.name, mcVersion: p.mcVersion,
+      mcType: p.mcType, loaderKey: p.loaderKey, loaderVersion: p.loaderVersion,
+      fileCount: p.fileCount, overrideCount: p.overrideCount,
+      summary: index_summary(p), note,
+    };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+// Apply a pack to a server whose loader is already installed.
+async function applyMrpack(serverId, installDir, filePath) {
+  const p = readMrpack(filePath);
+  log(serverId, 'info', `Applying modpack: ${p.name}`);
+
+  // Mods the pack marks as client-only would only crash a server.
+  const wanted = (p.index.files || []).filter(f => (f.env?.server || 'required') !== 'unsupported');
+  const skipped = (p.index.files || []).length - wanted.length;
+  if (skipped) log(serverId, 'dim', `Skipping ${skipped} client-only file${skipped !== 1 ? 's' : ''}.`);
+
+  let got = 0;
+  const failed = [];
+  for (const f of wanted) {
+    const dest = safeServerPath(installDir, f.path);
+    if (!dest) { failed.push(`${f.path} (unsafe path)`); continue; }
+    const url = (f.downloads || [])[0];
+    if (!url) { failed.push(`${f.path} (no download URL)`); continue; }
+    try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      await downloadAllowlisted(url, dest);
+      // Integrity: the index declares what it should be.
+      const want = f.hashes && (f.hashes.sha512 || f.hashes.sha1);
+      if (want) {
+        const algo = f.hashes.sha512 ? 'sha512' : 'sha1';
+        const actual = fileHash(dest, algo);
+        if (actual !== f.hashes[algo]) {
+          try { fs.unlinkSync(dest); } catch (e) {}
+          failed.push(`${path.basename(f.path)} (${algo} mismatch)`);
+          continue;
+        }
+      }
+      got++;
+      emit('console-progress', { serverId, text: `📦 ${p.name}  ${got}/${wanted.length}  ${path.basename(f.path)}` });
+    } catch (err) {
+      failed.push(`${path.basename(f.path)} (${err.message})`);
+    }
+  }
+
+  // overrides/ is whatever the pack ships itself — configs, and any jar that
+  // could not be a Modrinth link. server-overrides/ wins where both exist.
+  let unpacked = 0;
+  for (const prefix of ['overrides/', 'server-overrides/']) {
+    for (const e of p.entries) {
+      if (!e.name.startsWith(prefix) || e.name.endsWith('/')) continue;
+      const dest = safeServerPath(installDir, e.name.slice(prefix.length));
+      if (!dest) { failed.push(`${e.name} (unsafe path)`); continue; }
+      try {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, zipReadEntry(p.buf, e));
+        unpacked++;
+      } catch (err) { failed.push(`${e.name} (${err.message})`); }
+    }
+  }
+
+  log(serverId, 'success', `✔ ${p.name}: ${got} mod${got !== 1 ? 's' : ''} downloaded` +
+    (unpacked ? `, ${unpacked} file${unpacked !== 1 ? 's' : ''} unpacked` : ''));
+  if (failed.length) {
+    log(serverId, 'warn', `${failed.length} file${failed.length !== 1 ? 's' : ''} could not be installed: ` +
+      failed.slice(0, 5).join(', ') + (failed.length > 5 ? '…' : ''));
+  }
+  return { installed: got, unpacked, failed: failed.length, skipped };
+}
 
 // Install a Modrinth modpack (.mrpack) onto a server: download the pack, unzip it,
 // pull every server-side file to its path, and copy the overrides in. The version is
