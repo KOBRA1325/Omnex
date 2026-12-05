@@ -1,6 +1,6 @@
 {
   "name": "omnex",
-  "version": "0.5.128",
+  "version": "0.5.129",
   "description": "Omnex - Game Server Manager",
   "main": "main.js",
   "author": {
