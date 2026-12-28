@@ -1089,9 +1089,16 @@ ipcMain.handle('install-server', async (e, config) => createAndInstallServer(con
 // transfer folder + NoTransferFromFiltering, on auto-assigned unique ports, grouped
 // together in the sidebar, with cross-map transfers enabled. Installs run in the
 // background (one at a time — SteamCMD doesn't like parallel).
+// The official ASA maps and the level names the server launches with. Taken
+// from the ARK wiki's server configuration table rather than guessed: a wrong
+// name here is a server that will not boot.
+// Club ARK (BobsMissions_WP) is left out on purpose — it is the minigame hub
+// players travel to, not a map you host a survival server on.
 const ARK_MAP_DISPLAY = {
   'TheIsland_WP':'The Island', 'ScorchedEarth_WP':'Scorched Earth', 'TheCenter_WP':'The Center',
-  'Aberration_WP':'Aberration', 'Extinction_WP':'Extinction', 'Ragnarok_WP':'Ragnarok', 'Astraeos_WP':'Astraeos',
+  'Aberration_WP':'Aberration', 'Extinction_WP':'Extinction', 'Ragnarok_WP':'Ragnarok',
+  'Valguero_WP':'Valguero', 'Genesis_WP':'Genesis: Part 1', 'Astraeos_WP':'Astraeos',
+  'LostColony_WP':'Lost Colony', 'Dragontopia_WP':'Dragontopia',
 };
 ipcMain.handle('create-ark-cluster', async (e, { name, maps, basePort } = {}) => {
   const clusterName = String(name || '').trim();

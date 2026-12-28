@@ -466,6 +466,7 @@ const ARK_WP_TO_SLUG = {
   'Aberration_WP':'aberration', 'Extinction_WP':'extinction', 'Ragnarok_WP':'ragnarok',
   'Astraeos_WP':'astraeos', 'Svartalfheim_WP':'svartalfheim', 'Genesis_WP':'genesis',
   'Valguero_WP':'valguero', 'Genesis2_WP':'genesis', 'CrystalIsles_WP':'crystal-isles',
+  'LostColony_WP':'lost-colony', 'Dragontopia_WP':'dragontopia',
 };
 function asaMapUrl() {
   const s = getActive();
@@ -493,9 +494,13 @@ async function setAsaMap(name) {
 }
 
 // ── ARK: Survival Ascended cluster wizard ───────────────────────────────────────
+// Kept in step with ARK_MAP_DISPLAY in main.js, which is what the cluster
+// installer actually launches each server with.
 const ARK_CLUSTER_MAPS = [
   ['TheIsland_WP','The Island'], ['ScorchedEarth_WP','Scorched Earth'], ['TheCenter_WP','The Center'],
-  ['Aberration_WP','Aberration'], ['Extinction_WP','Extinction'], ['Ragnarok_WP','Ragnarok'], ['Astraeos_WP','Astraeos'],
+  ['Aberration_WP','Aberration'], ['Extinction_WP','Extinction'], ['Ragnarok_WP','Ragnarok'],
+  ['Valguero_WP','Valguero'], ['Genesis_WP','Genesis: Part 1'], ['Astraeos_WP','Astraeos'],
+  ['LostColony_WP','Lost Colony'], ['Dragontopia_WP','Dragontopia'],
 ];
 function openClusterWizard() {
   const grid = document.getElementById('clusterMaps');
